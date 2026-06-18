@@ -182,12 +182,20 @@ class AnthropicMessage(BaseModel):
     """
     Message in Anthropic format.
 
+    The native Anthropic Messages API only allows ``user`` and ``assistant``
+    roles inside the ``messages`` array (the system prompt is carried in the
+    top-level ``system`` field). However, some clients and relay/proxy chains
+    inline a message with ``role="system"`` inside ``messages``. To stay
+    compatible (and consistent with how the OpenAI adapter already handles
+    inline system messages), the gateway accepts ``system`` here and the
+    Anthropic converter extracts it into the system prompt.
+
     Attributes:
-        role: Message role (user or assistant)
+        role: Message role (user, assistant, or system)
         content: Message content (string or list of content blocks)
     """
 
-    role: Literal["user", "assistant"]
+    role: Literal["user", "assistant", "system"]
     content: Union[str, List[ContentBlock]]
 
     model_config = {"extra": "allow"}

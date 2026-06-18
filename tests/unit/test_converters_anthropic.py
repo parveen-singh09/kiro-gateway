@@ -25,6 +25,7 @@ from kiro.converters_anthropic import (
     convert_anthropic_tools,
     anthropic_to_kiro,
     extract_thinking_config_from_anthropic,
+    separate_inline_system_messages,
 )
 from kiro.converters_core import UnifiedMessage, UnifiedTool
 from kiro.models_anthropic import (
@@ -1884,3 +1885,232 @@ class TestAnthropicToKiroIntegration:
         print(f"Checking for <max_thinking_length>6000</max_thinking_length>...")
         assert "<max_thinking_length>6000</max_thinking_length>" in content
         assert "<thinking_mode>enabled</thinking_mode>" in content
+
+
+# ==================================================================================================
+# Tests for separate_inline_system_messages
+# ==================================================================================================
+
+
+class TestSeparateInlineSystemMessages:
+    """
+    Tests for separate_inline_system_messages function.
+
+    Some clients and relay/proxy chains inline a message with role="system"
+    inside the messages array. The native Anthropic API rejects this, but the
+    gateway tolerates it by extracting the text into the system prompt. These
+    tests exercise the extraction logic across edge cases and malformed inputs.
+    """
+
+    def test_no_system_messages_returns_empty_and_unchanged(self):
+        """
+        What it does: Verifies messages without system role are returned untouched.
+        Purpose: Ensure the common case (no inline system) is a no-op.
+        """
+        messages = [
+            AnthropicMessage(role="user", content="Hello"),
+            AnthropicMessage(role="assistant", content="Hi"),
+        ]
+
+        system_text, remaining = separate_inline_system_messages(messages)
+
+        assert system_text == ""
+        assert len(remaining) == 2
+        assert [m.role for m in remaining] == ["user", "assistant"]
+
+    def test_extracts_single_inline_system_string(self):
+        """
+        What it does: Extracts a single inline system message with string content.
+        Purpose: Core happy path for the compatibility fix.
+        """
+        messages = [
+            AnthropicMessage(role="system", content="Be concise."),
+            AnthropicMessage(role="user", content="Hello"),
+        ]
+
+        system_text, remaining = separate_inline_system_messages(messages)
+
+        assert system_text == "Be concise."
+        assert len(remaining) == 1
+        assert remaining[0].role == "user"
+
+    def test_extracts_multiple_inline_system_in_order(self):
+        """
+        What it does: Concatenates multiple inline system messages in order.
+        Purpose: Ensure ordering is preserved when several system turns exist.
+        """
+        messages = [
+            AnthropicMessage(role="system", content="Rule 1"),
+            AnthropicMessage(role="user", content="Hi"),
+            AnthropicMessage(role="system", content="Rule 2"),
+            AnthropicMessage(role="assistant", content="Sure"),
+        ]
+
+        system_text, remaining = separate_inline_system_messages(messages)
+
+        assert system_text == "Rule 1\nRule 2"
+        assert [m.role for m in remaining] == ["user", "assistant"]
+
+    def test_extracts_inline_system_with_content_blocks(self):
+        """
+        What it does: Extracts text from inline system message using content blocks.
+        Purpose: Ensure list-of-blocks content is flattened to text.
+        """
+        messages = [
+            AnthropicMessage(
+                role="system",
+                content=[
+                    TextContentBlock(type="text", text="Block A"),
+                    TextContentBlock(type="text", text="Block B"),
+                ],
+            ),
+            AnthropicMessage(role="user", content="Hello"),
+        ]
+
+        system_text, remaining = separate_inline_system_messages(messages)
+
+        assert system_text == "Block ABlock B"
+        assert len(remaining) == 1
+
+    def test_empty_system_content_is_skipped(self):
+        """
+        What it does: Empty inline system content does not add blank lines.
+        Purpose: Avoid polluting the system prompt with empty fragments.
+        """
+        messages = [
+            AnthropicMessage(role="system", content=""),
+            AnthropicMessage(role="user", content="Hello"),
+        ]
+
+        system_text, remaining = separate_inline_system_messages(messages)
+
+        assert system_text == ""
+        assert len(remaining) == 1
+
+    def test_handles_dict_messages(self):
+        """
+        What it does: Supports raw dict messages (defensive robustness).
+        Purpose: Ensure the helper does not crash on dict inputs.
+        """
+        messages = [
+            {"role": "system", "content": "Dict system"},
+            {"role": "user", "content": "Hi"},
+        ]
+
+        system_text, remaining = separate_inline_system_messages(messages)
+
+        assert system_text == "Dict system"
+        assert len(remaining) == 1
+        assert remaining[0]["role"] == "user"
+
+    def test_only_system_messages_returns_empty_remaining(self):
+        """
+        What it does: All-system input yields empty remaining list.
+        Purpose: Boundary condition where no conversational turns remain.
+        """
+        messages = [
+            AnthropicMessage(role="system", content="A"),
+            AnthropicMessage(role="system", content="B"),
+        ]
+
+        system_text, remaining = separate_inline_system_messages(messages)
+
+        assert system_text == "A\nB"
+        assert remaining == []
+
+
+# ==================================================================================================
+# Tests for anthropic_to_kiro inline system handling
+# ==================================================================================================
+
+
+class TestAnthropicToKiroInlineSystem:
+    """Tests that anthropic_to_kiro merges inline system messages into the prompt."""
+
+    def test_inline_system_message_merged_into_prompt(self):
+        """
+        What it does: Verifies an inline role="system" message reaches the prompt.
+        Purpose: Reproduces the 422 scenario and confirms the gateway now accepts it.
+        """
+        request = AnthropicMessagesRequest(
+            model="claude-sonnet-4-5",
+            messages=[
+                AnthropicMessage(role="system", content="You are a pirate."),
+                AnthropicMessage(role="user", content="Hello!"),
+            ],
+            max_tokens=1024,
+        )
+
+        with patch(
+            "kiro.converters_anthropic.get_model_id_for_kiro",
+            return_value="claude-sonnet-4.5",
+        ):
+            with patch("kiro.converters_core.FAKE_REASONING_ENABLED", False):
+                result = anthropic_to_kiro(request, "conv-123", "arn:aws:test")
+
+        content = result["conversationState"]["currentMessage"]["userInputMessage"][
+            "content"
+        ]
+        assert "You are a pirate." in content
+        assert "Hello!" in content
+
+    def test_inline_system_appended_after_top_level_system(self):
+        """
+        What it does: Top-level system precedes inline system text in the prompt.
+        Purpose: Ensure both system sources are combined in the right order.
+        """
+        request = AnthropicMessagesRequest(
+            model="claude-sonnet-4-5",
+            messages=[
+                AnthropicMessage(role="system", content="INLINE_SYSTEM"),
+                AnthropicMessage(role="user", content="Hi"),
+            ],
+            max_tokens=1024,
+            system="TOP_LEVEL_SYSTEM",
+        )
+
+        with patch(
+            "kiro.converters_anthropic.get_model_id_for_kiro",
+            return_value="claude-sonnet-4.5",
+        ):
+            with patch("kiro.converters_core.FAKE_REASONING_ENABLED", False):
+                result = anthropic_to_kiro(request, "conv-123", "arn:aws:test")
+
+        content = result["conversationState"]["currentMessage"]["userInputMessage"][
+            "content"
+        ]
+        assert "TOP_LEVEL_SYSTEM" in content
+        assert "INLINE_SYSTEM" in content
+        assert content.index("TOP_LEVEL_SYSTEM") < content.index("INLINE_SYSTEM")
+
+    def test_inline_system_does_not_become_user_turn(self):
+        """
+        What it does: Inline system message is not converted into a user turn.
+        Purpose: Confirm system content goes to the prompt, not the conversation.
+        """
+        request = AnthropicMessagesRequest(
+            model="claude-sonnet-4-5",
+            messages=[
+                AnthropicMessage(role="system", content="System rule"),
+                AnthropicMessage(role="user", content="First"),
+                AnthropicMessage(role="assistant", content="Reply"),
+                AnthropicMessage(role="user", content="Second"),
+            ],
+            max_tokens=1024,
+        )
+
+        with patch(
+            "kiro.converters_anthropic.get_model_id_for_kiro",
+            return_value="claude-sonnet-4.5",
+        ):
+            with patch("kiro.converters_core.FAKE_REASONING_ENABLED", False):
+                result = anthropic_to_kiro(request, "conv-123", "arn:aws:test")
+
+        # History should contain only the user/assistant turns (system extracted).
+        history = result["conversationState"].get("history", [])
+        # First user turn carries the system prompt; assistant reply follows.
+        assert any("assistantResponseMessage" in entry for entry in history)
+        current_content = result["conversationState"]["currentMessage"][
+            "userInputMessage"
+        ]["content"]
+        assert "Second" in current_content

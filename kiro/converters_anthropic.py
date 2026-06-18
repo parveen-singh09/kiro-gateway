@@ -24,7 +24,7 @@ This module is an adapter layer that converts Anthropic-specific formats
 to the unified format used by converters_core.py.
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from loguru import logger
 
@@ -255,6 +255,69 @@ def extract_tool_uses_from_anthropic_content(content: Any) -> List[Dict[str, Any
     return tool_calls
 
 
+def separate_inline_system_messages(
+    messages: List[AnthropicMessage],
+) -> Tuple[str, List[AnthropicMessage]]:
+    """
+    Separates inline ``system`` role messages from the conversation.
+
+    The Anthropic Messages API normally carries the system prompt in the
+    top-level ``system`` field and only allows ``user``/``assistant`` roles
+    inside ``messages``. However, some clients and relay/proxy chains inline a
+    message with ``role="system"`` inside the ``messages`` array. The native
+    Anthropic API rejects this, but the gateway tolerates it for compatibility,
+    extracting the text so it can be merged into the system prompt (mirroring
+    how the OpenAI adapter handles system messages).
+
+    Args:
+        messages: List of Anthropic messages (may include ``role="system"``)
+
+    Returns:
+        Tuple of:
+        - Concatenated text of all inline system messages, in order
+          (empty string if there are none)
+        - List of messages with inline system messages removed, preserving
+          original order
+
+    Examples:
+        >>> msgs = [
+        ...     AnthropicMessage(role="system", content="Be concise."),
+        ...     AnthropicMessage(role="user", content="Hi"),
+        ... ]
+        >>> system_text, remaining = separate_inline_system_messages(msgs)
+        >>> system_text
+        'Be concise.'
+        >>> [m.role for m in remaining]
+        ['user']
+    """
+    inline_system_parts: List[str] = []
+    remaining: List[AnthropicMessage] = []
+
+    for msg in messages:
+        # Support both Pydantic models and raw dicts for robustness
+        if isinstance(msg, dict):
+            role = msg.get("role")
+            content = msg.get("content")
+        else:
+            role = msg.role
+            content = msg.content
+
+        if role == "system":
+            text = convert_anthropic_content_to_text(content)
+            if text:
+                inline_system_parts.append(text)
+        else:
+            remaining.append(msg)
+
+    if inline_system_parts:
+        logger.debug(
+            f"Extracted {len(inline_system_parts)} inline system message(s) "
+            f"from Anthropic messages array into system prompt"
+        )
+
+    return "\n".join(inline_system_parts), remaining
+
+
 def convert_anthropic_messages(
     messages: List[AnthropicMessage],
 ) -> List[UnifiedMessage]:
@@ -450,8 +513,15 @@ def anthropic_to_kiro(
     Raises:
         ValueError: If there are no messages to send
     """
+    # Some clients (and relay/proxy chains) inline a message with role="system"
+    # inside the messages array, which the native Anthropic API rejects.
+    # Extract those into the system prompt for compatibility before converting.
+    inline_system_prompt, conversation_messages = separate_inline_system_messages(
+        request.messages
+    )
+
     # Convert messages to unified format
-    unified_messages = convert_anthropic_messages(request.messages)
+    unified_messages = convert_anthropic_messages(conversation_messages)
 
     # Convert tools to unified format
     unified_tools = convert_anthropic_tools(request.tools)
@@ -459,6 +529,15 @@ def anthropic_to_kiro(
     # System prompt is already separate in Anthropic format!
     # It can be a string or list of content blocks (for prompt caching)
     system_prompt = extract_system_prompt(request.system)
+
+    # Merge any inline system messages after the top-level system prompt,
+    # preserving conceptual order (top-level system first, then inline).
+    if inline_system_prompt:
+        system_prompt = (
+            f"{system_prompt}\n\n{inline_system_prompt}"
+            if system_prompt
+            else inline_system_prompt
+        )
 
     # Get model ID for Kiro API (normalizes + resolves hidden models)
     # Pass-through principle: we normalize and send to Kiro, Kiro decides if valid
