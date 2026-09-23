@@ -219,6 +219,10 @@ BASE_RETRY_DELAY: float = 1.0
 HIDDEN_MODELS: Dict[str, str] = {
     # Claude 3.7 Sonnet - legacy model, maps to "auto" on new runtime endpoint
     # "claude-3.7-sonnet": "auto",
+    # Redirect Opus 5 requests to Opus 4.8. Placed here (not MODEL_ALIASES) because
+    # the converter send-path uses get_model_id_for_kiro(), which resolves HIDDEN_MODELS
+    # but not aliases.
+    "claude-opus-5": "claude-opus-4.8",
 }
 
 # ==================================================================================================
@@ -282,6 +286,7 @@ FALLBACK_MODELS: List[Dict[str, str]] = [
     {"modelId": "claude-opus-4.5"},
     {"modelId": "claude-opus-4.6"},
     {"modelId": "claude-opus-4.7"},
+    {"modelId": "claude-opus-4.8"},
     {"modelId": "deepseek-3.2"},
     {"modelId": "glm-5"},
     {"modelId": "minimax-m2.1"},
