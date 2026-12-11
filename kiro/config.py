@@ -222,7 +222,13 @@ HIDDEN_MODELS: Dict[str, str] = {
     # Redirect Opus 5 requests to Opus 4.8. Placed here (not MODEL_ALIASES) because
     # the converter send-path uses get_model_id_for_kiro(), which resolves HIDDEN_MODELS
     # but not aliases.
+    #
+    # Both the bare major ("claude-opus-5") and the minor-versioned form
+    # ("claude-opus-5.5", from clients that send "claude-opus-5-5") are mapped, since
+    # normalize_model_name() keeps the minor version and would otherwise pass it through
+    # to Kiro unchanged, producing a 400 "Invalid model ID".
     "claude-opus-5": "claude-opus-4.8",
+    "claude-opus-5.5": "claude-opus-4.8",
 }
 
 # ==================================================================================================
